@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pricer"
+version = "0.1.0"
+description = "An LLM-based product price-estimation engine and deal-hunting toolkit"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "datasets",
+    "transformers",
+    "torch",
+    "scikit-learn",
+    "sentence-transformers",
+    "chromadb",
+    "openai",
+    "litellm",
+    "modal",
+    "pydantic",
+    "feedparser",
+    "beautifulsoup4",
+    "requests",
+    "tqdm",
+    "numpy",
+    "plotly",
+    "python-dotenv",
+    "typing-extensions",
+    "groq",
+    "gradio",
+]
+
+[project.scripts]
+pricer = "pricer.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pricer*"]

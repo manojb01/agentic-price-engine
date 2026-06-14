@@ -1,0 +1,17 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.DS_Store
+data/
+*.pth
+*.pkl
+batches/
+output/
+lite/
+full/
+.ipynb_checkpoints/
+memory.json
+products_vectorstore/

@@ -1,0 +1,130 @@
+"""Training loop for the residual deep neural network price estimator.
+
+Produces the weights file consumed at inference time by
+:class:`pricer.pricing.neural.NeuralNetworkEstimator`.
+"""
+
+import numpy as np
+from tqdm.auto import tqdm
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader, TensorDataset
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from sklearn.feature_extraction.text import HashingVectorizer
+
+from pricer.pricing.neural import DeepNeuralNetwork, select_device
+
+
+class DeepNeuralNetworkTrainer:
+    """Fits a :class:`DeepNeuralNetwork` on hashed bag-of-words item summaries."""
+
+    def __init__(self, train, val):
+        self.train_data = train
+        self.val_data = val
+        self.vectorizer = None
+        self.model = None
+        self.device = None
+        self.loss_function = None
+        self.optimizer = None
+        self.scheduler = None
+        self.train_dataset = None
+        self.train_loader = None
+        self.y_mean = None
+        self.y_std = None
+
+        np.random.seed(42)
+        torch.manual_seed(42)
+        torch.cuda.manual_seed(42)
+
+    def setup(self):
+        self.vectorizer = HashingVectorizer(n_features=5000, stop_words="english", binary=True)
+
+        train_documents = [item.summary for item in self.train_data]
+        X_train_np = self.vectorizer.fit_transform(train_documents)
+        self.X_train = torch.FloatTensor(X_train_np.toarray())
+        y_train_np = np.array([float(item.price) for item in self.train_data])
+        self.y_train = torch.FloatTensor(y_train_np).unsqueeze(1)
+
+        val_documents = [item.summary for item in self.val_data]
+        X_val_np = self.vectorizer.transform(val_documents)
+        self.X_val = torch.FloatTensor(X_val_np.toarray())
+        y_val_np = np.array([float(item.price) for item in self.val_data])
+        self.y_val = torch.FloatTensor(y_val_np).unsqueeze(1)
+
+        y_train_log = torch.log(self.y_train + 1)
+        y_val_log = torch.log(self.y_val + 1)
+        self.y_mean = y_train_log.mean()
+        self.y_std = y_train_log.std()
+        self.y_train_norm = (y_train_log - self.y_mean) / self.y_std
+        self.y_val_norm = (y_val_log - self.y_mean) / self.y_std
+
+        self.model = DeepNeuralNetwork(self.X_train.shape[1])
+        total_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        print(f"Deep Neural Network created with {total_params:,} parameters")
+
+        self.device = select_device()
+        print(f"Using {self.device}")
+
+        self.model.to(self.device)
+        self.loss_function = nn.L1Loss()
+        self.optimizer = optim.AdamW(self.model.parameters(), lr=0.001, weight_decay=0.01)
+        self.scheduler = CosineAnnealingLR(self.optimizer, T_max=10, eta_min=0)
+
+        self.train_dataset = TensorDataset(self.X_train, self.y_train_norm)
+        self.train_loader = DataLoader(self.train_dataset, batch_size=64, shuffle=True)
+
+    def train(self, epochs=5):
+        for epoch in range(1, epochs + 1):
+            self.model.train()
+            train_losses = []
+
+            for batch_X, batch_y in tqdm(self.train_loader):
+                batch_X = batch_X.to(self.device)
+                batch_y = batch_y.to(self.device)
+
+                self.optimizer.zero_grad()
+                outputs = self.model(batch_X)
+                loss = self.loss_function(outputs, batch_y)
+                loss.backward()
+
+                # Gradient clipping
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+
+                self.optimizer.step()
+                train_losses.append(loss.item())
+
+            # Validation
+            self.model.eval()
+            with torch.no_grad():
+                val_outputs = self.model(self.X_val.to(self.device))
+                val_loss = self.loss_function(val_outputs, self.y_val_norm.to(self.device))
+
+                # Convert back to original scale for meaningful metrics
+                val_outputs_orig = torch.exp(val_outputs * self.y_std + self.y_mean) - 1
+                mae = torch.abs(val_outputs_orig - self.y_val.to(self.device)).mean()
+
+            avg_train_loss = np.mean(train_losses)
+            print(f"Epoch [{epoch}/{epochs}]")
+            print(f"Train Loss: {avg_train_loss:.4f}, Val Loss: {val_loss.item():.4f}")
+            print(f"Val mean absolute error: ${mae.item():.2f}")
+            print(f"Learning rate: {self.scheduler.get_last_lr()[0]:.6f}")
+
+            self.scheduler.step()
+
+    def save(self, path):
+        torch.save(self.model.state_dict(), path)
+
+    def load(self, path):
+        self.model.load_state_dict(torch.load(path))
+        self.model.to(self.device)
+
+    def inference(self, item):
+        self.model.eval()
+        with torch.no_grad():
+            vector = self.vectorizer.transform([item.summary])
+            vector = torch.FloatTensor(vector.toarray()).to(self.device)
+            pred = self.model(vector)[0]
+            result = torch.exp(pred * self.y_std + self.y_mean) - 1
+            result = result.item()
+        return max(0, result)
